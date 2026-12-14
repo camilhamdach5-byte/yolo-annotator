@@ -20,13 +20,13 @@ button:disabled{opacity:.45}input[type=number]{background:#263a4d;color:white;bo
 </div>
 <div class="toolbar">
 <button id="prev">◀ Précédente</button><button id="next">Suivante ▶</button>
-<button id="edit" class="active">Modifier</button><button id="add">+ Rectangle</button><button id="del">Supprimer</button>
+<button id="edit" class="active">Modifier</button><button id="add">+ Rectangle</button><button id="pan">Déplacement</button><button id="del">Supprimer</button>
 <label>Classe <input id="cls" type="number" min="0" step="1" value="0"></label><button id="apply">Appliquer</button>
-<button id="undo">Annuler</button><button id="zin">Zoom +</button><button id="zout">Zoom −</button>
+<button id="undo">Annuler</button><button id="zin">Zoom +</button><button id="zout">Zoom −</button><button id="fit">Ajuster</button>
 <button id="export" class="primary">Exporter labels ZIP</button>
 </div><div id="error" role="alert"></div><div id="status">Commence par « Tester la démo » pour vérifier l'affichage.</div>
 <div id="view"><canvas id="canvas" width="300" height="180"></canvas></div>
-<p class="hint">Modifier : toucher un rectangle puis le déplacer, ou déplacer une poignée dans un coin. Ajouter : tracer un rectangle avec le doigt. Seuls les labels TXT sont exportés, jamais les images. Les fichiers restent dans Safari ; exporte régulièrement pour sauvegarder tes corrections. Pour importer un groupe, sélectionne toutes ses images, puis les TXT portant les mêmes noms.</p>
+<p class="hint">Zoom : écarter ou rapprocher deux doigts. Déplacement : glisser avec deux doigts, ou activer Déplacement et glisser avec un doigt. Ajuster : revenir à la vue complète. Modifier : toucher un rectangle puis le déplacer, ou déplacer une poignée dans un coin. Ajouter : tracer un rectangle avec le doigt. Seuls les labels TXT sont exportés, jamais les images. Les fichiers restent dans Safari ; exporte régulièrement pour sauvegarder tes corrections. Pour importer un groupe, sélectionne toutes ses images, puis les TXT portant les mêmes noms.</p>
 </main><script>
 "use strict";
 const $=id=>document.getElementById(id);
@@ -68,8 +68,8 @@ async function load(){
  try{const im=await readImage(file);if(at!==index)return;current=im;currentBoxes=(annotations.get(stem(file.name))||[]).map(b=>({...b}));draw();}
  catch(e){error(e.message);setStatus("Échec du chargement");draw();}
 }
-function chooseMode(m){mode=m;$("edit").classList.toggle("active",m==="edit");$("add").classList.toggle("active",m==="add");}
-$("edit").onclick=()=>chooseMode("edit");$("add").onclick=()=>chooseMode("add");
+function chooseMode(m){mode=m;$("edit").classList.toggle("active",m==="edit");$("add").classList.toggle("active",m==="add");$("pan").classList.toggle("active",m==="pan");}
+$("pan").onclick=()=>chooseMode("pan");$("edit").onclick=()=>chooseMode("edit");$("add").onclick=()=>chooseMode("add");
 $("imgs").onchange=async()=>{save();files=Array.from($("imgs").files).filter(f=>/\.(png|jpe?g|webp)$/i.test(f.name)).sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));index=0;changed.clear();annotations.clear();originals.clear();zoom=1;await load();};
 $("labs").onchange=async()=>{save();try{const next=[];for(const file of $("labs").files){if(file.name.toLowerCase()==="classes.txt")continue;const txt=await readText(file);next.push({name:stem(file.name),boxes:parseYOLO(txt,file.name),txt});}
  for(const item of next){annotations.set(item.name,item.boxes);originals.set(item.name,item.txt);changed.delete(item.name);}await load();
@@ -78,7 +78,45 @@ $("labs").onchange=async()=>{save();try{const next=[];for(const file of $("labs"
  }catch(e){error(e.message);}};
 async function go(delta){if(!files.length)return;save();index=lim(index+delta,0,files.length-1);await load();}
 $("prev").onclick=()=>go(-1);$("next").onclick=()=>go(1);
-$("zin").onclick=()=>{zoom=Math.min(6,zoom*1.35);draw();};$("zout").onclick=()=>{zoom=Math.max(.5,zoom/1.35);draw();};
+const view=$("view");
+function zoomAt(z,x,y,anchorX=x,anchorY=y){
+ if(!current)return;
+ const rect=canvas.getBoundingClientRect(), vr=view.getBoundingClientRect();
+ const fx=(anchorX-rect.left)/rect.width,fy=(anchorY-rect.top)/rect.height;
+ zoom=lim(z,.5,6);draw();
+ view.scrollLeft=fx*canvas.width-(x-vr.left-view.clientLeft);
+ view.scrollTop=fy*canvas.height-(y-vr.top-view.clientTop);
+}
+function centerZoom(f){const r=view.getBoundingClientRect();zoomAt(zoom*f,r.left+view.clientWidth/2,r.top+view.clientHeight/2);}
+$("zin").onclick=()=>centerZoom(1.35);$("zout").onclick=()=>centerZoom(1/1.35);
+$("fit").onclick=()=>{if(!current)return;const base=Math.min(current.naturalWidth||current.width,Math.max(280,view.clientWidth-4));zoom=Math.min(1,view.clientHeight/(base*(current.naturalHeight||current.height)/(current.naturalWidth||current.width)));draw();view.scrollLeft=0;view.scrollTop=0;};
+const touches=new Map();let gesture=null,blocked=false;
+function pair(){const [a,b]=Array.from(touches.values());return {x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.max(1,Math.hypot(a.x-b.x,a.y-b.y))};}
+function cancelEdit(){if(drag&&undoStack.length){currentBoxes=JSON.parse(undoStack.pop());drag=null;selected=-1;draw();}}
+canvas.addEventListener("pointerdown",e=>{
+ if(!current)return;
+ touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(touches.size>=2||mode==="pan"||blocked){
+  cancelEdit();blocked=true;canvas.setPointerCapture(e.pointerId);
+  gesture=touches.size>=2?pair():{x:e.clientX,y:e.clientY,d:0};
+  e.preventDefault();e.stopImmediatePropagation();
+ }
+},true);
+canvas.addEventListener("pointermove",e=>{
+ if(!touches.has(e.pointerId))return;
+ touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(!blocked)return;
+ if(gesture&&touches.size>=2){const p=pair();zoomAt(zoom*p.d/Math.max(1,gesture.d),p.x,p.y,gesture.x,gesture.y);gesture=p;}
+ else if(gesture&&touches.size===1){view.scrollLeft-=e.clientX-gesture.x;view.scrollTop-=e.clientY-gesture.y;gesture={x:e.clientX,y:e.clientY,d:0};}
+ e.preventDefault();e.stopImmediatePropagation();
+},true);
+function finishGesture(e){
+ touches.delete(e.pointerId);
+ if(!blocked)return;
+ if(touches.size>=2)gesture=pair();else if(touches.size===1){const p=Array.from(touches.values())[0];gesture={...p,d:0};}else{gesture=null;blocked=false;}
+ e.stopImmediatePropagation();
+}
+canvas.addEventListener("pointerup",finishGesture,true);canvas.addEventListener("pointercancel",finishGesture,true);
 function pointer(e){const r=canvas.getBoundingClientRect();return [lim((e.clientX-r.left)/r.width,0,1),lim((e.clientY-r.top)/r.height,0,1)];}
 function snapshot(){undoStack.push(JSON.stringify(currentBoxes));if(undoStack.length>40)undoStack.shift();}
 canvas.addEventListener("pointerdown",e=>{
