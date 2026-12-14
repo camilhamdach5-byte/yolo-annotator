@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>YOLO Annotator — iPad</title>
+<style>
+:root{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}*{box-sizing:border-box}
+body{margin:0;background:#111b26;color:#eef3f8}header{padding:14px 16px;background:#1a293a;border-bottom:1px solid #344556}h1{font-size:21px;margin:0 0 5px}small,.hint{color:#bcc9d8}
+main{padding:12px;max-width:1180px;margin:auto}.uploads,.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.filepick,button{background:#30465d;color:#fff;border:1px solid #577087;border-radius:9px;padding:12px 13px;font-size:15px;cursor:pointer;min-height:44px}
+.filepick{display:inline-flex;align-items:center;gap:6px;position:relative;overflow:hidden}.filepick input{position:absolute;inset:0;opacity:0;width:100%;cursor:pointer}
+button:active{background:#54718f}button.active{background:#168a70;border-color:#28ba93}button.primary{background:#168a70;border-color:#28ba93}
+button:disabled{opacity:.45}input[type=number]{background:#263a4d;color:white;border:1px solid #69819b;border-radius:5px;width:62px;padding:10px;font-size:16px}
+#status{padding:10px;background:#203044;border-radius:8px;margin-bottom:10px;overflow-wrap:anywhere}
+#view{background:#080e15;border:1px solid #344556;overflow:auto;max-height:62vh;border-radius:9px;text-align:left}canvas{display:block;touch-action:none;max-width:none}
+.hint{line-height:1.55;font-size:14px}#error{display:none;background:#693c3c;border-radius:7px;padding:10px;margin-bottom:10px;white-space:pre-wrap}
+</style></head>
+<body><header><h1>YOLO Annotator</h1><small>Annotations YOLO TXT · Fonctionnement local sur ton appareil · Sans serveur de données</small></header>
+<main><div class="uploads">
+<label class="filepick">📷 Choisir les images <input id="imgs" type="file" accept="image/*,.jpg,.jpeg,.png,.webp" multiple></label>
+<label class="filepick">📄 Choisir les labels TXT <input id="labs" type="file" accept=".txt,text/plain" multiple></label>
+<button id="demo">Tester la démo</button>
+</div>
+<div class="toolbar">
+<button id="prev">◀ Précédente</button><button id="next">Suivante ▶</button>
+<button id="edit" class="active">Modifier</button><button id="add">+ Rectangle</button><button id="del">Supprimer</button>
+<label>Classe <input id="cls" type="number" min="0" step="1" value="0"></label><button id="apply">Appliquer</button>
+<button id="undo">Annuler</button><button id="zin">Zoom +</button><button id="zout">Zoom −</button>
+<button id="export" class="primary">Exporter labels ZIP</button>
+</div><div id="error" role="alert"></div><div id="status">Commence par « Tester la démo » pour vérifier l'affichage.</div>
+<div id="view"><canvas id="canvas" width="300" height="180"></canvas></div>
+<p class="hint">Modifier : toucher un rectangle puis le déplacer, ou déplacer une poignée dans un coin. Ajouter : tracer un rectangle avec le doigt. Seuls les labels TXT sont exportés, jamais les images. Les fichiers restent dans Safari ; exporte régulièrement pour sauvegarder tes corrections. Pour importer un groupe, sélectionne toutes ses images, puis les TXT portant les mêmes noms.</p>
+</main><script>
+"use strict";
+const $=id=>document.getElementById(id);
+const canvas=$("canvas"),ctx=canvas.getContext("2d");
+let files=[],annotations=new Map(),originals=new Map(),index=0,current=null,currentBoxes=[],selected=-1,mode="edit",zoom=1,drag=null,undoStack=[],changed=new Set();
+const stem=s=>s.replace(/\.[^.]+$/,""),lim=(v,a,b)=>Math.max(a,Math.min(b,v));
+function error(message){$("error").style.display=message?"block":"none";$("error").textContent=message||"";}
+function setStatus(s){$("status").textContent=s;}
+function save(){if(current && files[index])annotations.set(stem(files[index].name),currentBoxes.map(b=>({...b})));}
+function mark(){if(files[index]){changed.add(stem(files[index].name));save();}draw();}
+function parseYOLO(text,name){
+ const out=[];for(const line of text.split(/\r?\n/)){const s=line.trim();if(!s)continue;const parts=s.split(/\s+/).map(Number);
+ if(parts.length!==5||parts.some(v=>!Number.isFinite(v))||!Number.isInteger(parts[0])||parts[0]<0||parts[3]<=0||parts[4]<=0)throw Error("Fichier invalide : "+name+" → "+s);
+ out.push({k:parts[0],x:parts[1]-parts[3]/2,y:parts[2]-parts[4]/2,w:parts[3],h:parts[4]});}
+ return out;
+}
+function serialize(boxes){return boxes.map(b=>[b.k,...[b.x+b.w/2,b.y+b.h/2,b.w,b.h].map(v=>v.toFixed(8))].join(" ")).join("\n")+(boxes.length?"\n":"");}
+function readText(f){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(Error("Impossible de lire "+f.name));reader.readAsText(f);});}
+function readImage(f){return new Promise((resolve,reject)=>{const r=new FileReader();r.onerror=()=>reject(Error("Lecture impossible : "+f.name));r.onload=()=>{const im=new Image();im.onload=()=>resolve(im);im.onerror=()=>reject(Error("Image illisible : "+f.name));im.src=r.result;};r.readAsDataURL(f);});}
+function draw(){
+ if(!current){canvas.width=300;canvas.height=180;ctx.fillStyle="#101b29";ctx.fillRect(0,0,300,180);ctx.fillStyle="#b7c8da";ctx.font="15px sans-serif";ctx.fillText("Importer des images ou tester la démo",13,90);return;}
+ const containerWidth=Math.max(280,$("view").clientWidth-4);
+ const base=Math.min(current.naturalWidth||current.width,containerWidth);
+ const width=Math.round(base*zoom),height=Math.round(width*(current.naturalHeight||current.height)/(current.naturalWidth||current.width));
+ canvas.width=width;canvas.height=height;ctx.drawImage(current,0,0,width,height);
+ currentBoxes.forEach((b,i)=>{
+  const x=b.x*width,y=b.y*height,w=b.w*width,h=b.h*height;
+  ctx.lineWidth=2;ctx.strokeStyle=i===selected?"#ffcf4b":"#32ef97";ctx.strokeRect(x,y,w,h);
+  ctx.font="bold 14px sans-serif";ctx.fillStyle=ctx.strokeStyle;ctx.fillText(String(b.k),x+4,Math.max(14,y+16));
+  if(i===selected){for(const [px,py] of [[x,y],[x+w,y],[x,y+h],[x+w,y+h]]){ctx.fillStyle="#ffcf4b";ctx.fillRect(px-6,py-6,12,12);}}
+ });
+ const n=files[index]?files[index].name:"demo";
+ setStatus((index+1)+"/"+files.length+" — "+n+" — "+currentBoxes.length+" objets — "+changed.size+" image(s) modifiée(s)");
+}
+async function load(){
+ error("");selected=-1;drag=null;undoStack=[];current=null;
+ if(!files.length){draw();return;}
+ const at=index, file=files[at];setStatus("Chargement de "+file.name+"…");
+ try{const im=await readImage(file);if(at!==index)return;current=im;currentBoxes=(annotations.get(stem(file.name))||[]).map(b=>({...b}));draw();}
+ catch(e){error(e.message);setStatus("Échec du chargement");draw();}
+}
+function chooseMode(m){mode=m;$("edit").classList.toggle("active",m==="edit");$("add").classList.toggle("active",m==="add");}
+$("edit").onclick=()=>chooseMode("edit");$("add").onclick=()=>chooseMode("add");
+$("imgs").onchange=async()=>{save();files=Array.from($("imgs").files).filter(f=>/\.(png|jpe?g|webp)$/i.test(f.name)).sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));index=0;changed.clear();annotations.clear();originals.clear();zoom=1;await load();};
+$("labs").onchange=async()=>{save();try{const next=[];for(const file of $("labs").files){if(file.name.toLowerCase()==="classes.txt")continue;const txt=await readText(file);next.push({name:stem(file.name),boxes:parseYOLO(txt,file.name),txt});}
+ for(const item of next){annotations.set(item.name,item.boxes);originals.set(item.name,item.txt);changed.delete(item.name);}await load();
+ const matching=next.filter(item=>files.some(f=>stem(f.name)===item.name)).length;
+ if(next.length&&!matching)error("Aucun nom de label ne correspond aux images sélectionnées. Vérifie que image.jpg correspond à image.txt.");
+ }catch(e){error(e.message);}};
+async function go(delta){if(!files.length)return;save();index=lim(index+delta,0,files.length-1);await load();}
+$("prev").onclick=()=>go(-1);$("next").onclick=()=>go(1);
+$("zin").onclick=()=>{zoom=Math.min(6,zoom*1.35);draw();};$("zout").onclick=()=>{zoom=Math.max(.5,zoom/1.35);draw();};
+function pointer(e){const r=canvas.getBoundingClientRect();return [lim((e.clientX-r.left)/r.width,0,1),lim((e.clientY-r.top)/r.height,0,1)];}
+function snapshot(){undoStack.push(JSON.stringify(currentBoxes));if(undoStack.length>40)undoStack.shift();}
+canvas.addEventListener("pointerdown",e=>{
+ if(!current)return;const [x,y]=pointer(e);drag=null;
+ if(mode==="add"){snapshot();const k=Math.max(0,Math.floor(Number($("cls").value)||0));currentBoxes.push({k,x,y,w:0,h:0});selected=currentBoxes.length-1;drag={type:"new",x,y};}
+ else{
+  const b=currentBoxes[selected];let opposite=null;
+  if(b){for(const [cx,cy] of [[0,0],[1,0],[0,1],[1,1]]){if(Math.abs((x-b.x-cx*b.w)*canvas.width)<21&&Math.abs((y-b.y-cy*b.h)*canvas.height)<21){opposite=[b.x+(1-cx)*b.w,b.y+(1-cy)*b.h];break;}}}
+  if(opposite){snapshot();drag={type:"resize",x:opposite[0],y:opposite[1]};}
+  else {selected=-1;for(let i=currentBoxes.length-1;i>=0;i--){const t=currentBoxes[i];if(x>=t.x&&x<=t.x+t.w&&y>=t.y&&y<=t.y+t.h){selected=i;break;}}
+   if(selected>=0){snapshot();drag={type:"move",dx:x-currentBoxes[selected].x,dy:y-currentBoxes[selected].y};}}
+ }
+ if(selected>=0)$("cls").value=currentBoxes[selected].k;
+ if(drag){canvas.setPointerCapture(e.pointerId);e.preventDefault();}
+ draw();
+});
+canvas.addEventListener("pointermove",e=>{
+ if(!drag||selected<0)return;const [x,y]=pointer(e),b=currentBoxes[selected];
+ if(drag.type==="move"){b.x=lim(x-drag.dx,0,Math.max(0,1-b.w));b.y=lim(y-drag.dy,0,Math.max(0,1-b.h));}
+ else{b.x=Math.min(x,drag.x);b.y=Math.min(y,drag.y);b.w=Math.abs(x-drag.x);b.h=Math.abs(y-drag.y);}
+ draw();e.preventDefault();
+});
+function endDrag(){if(!drag)return;if(selected>=0){const b=currentBoxes[selected];if(b.w<.00005||b.h<.00005){currentBoxes=JSON.parse(undoStack.pop());selected=-1;}}drag=null;mark();}
+canvas.addEventListener("pointerup",endDrag);canvas.addEventListener("pointercancel",endDrag);
+$("del").onclick=()=>{if(selected<0)return;snapshot();currentBoxes.splice(selected,1);selected=-1;mark();};
+$("apply").onclick=()=>{if(selected<0)return;snapshot();currentBoxes[selected].k=Math.max(0,Math.floor(Number($("cls").value)||0));mark();};
+$("undo").onclick=()=>{if(!undoStack.length)return;currentBoxes=JSON.parse(undoStack.pop());selected=-1;mark();};
+// ZIP sans dépendances ni services externes
+function crc32(arr){let crc=-1;for(const byte of arr){crc^=byte;for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);}return (crc^-1)>>>0;}
+function makeZip(entries){const enc=new TextEncoder(),chunks=[],central=[];let offset=0,centralSize=0;
+ for(const [name,text] of entries){const nb=enc.encode(name),data=enc.encode(text),crc=crc32(data);
+ const h=new Uint8Array(30+nb.length),v=new DataView(h.buffer);v.setUint32(0,0x04034b50,true);v.setUint16(4,20,true);v.setUint16(6,2048,true);v.setUint32(14,crc,true);v.setUint32(18,data.length,true);v.setUint32(22,data.length,true);v.setUint16(26,nb.length,true);h.set(nb,30);
+ const c=new Uint8Array(46+nb.length),d=new DataView(c.buffer);d.setUint32(0,0x02014b50,true);d.setUint16(4,20,true);d.setUint16(6,20,true);d.setUint16(8,2048,true);d.setUint32(16,crc,true);d.setUint32(20,data.length,true);d.setUint32(24,data.length,true);d.setUint16(28,nb.length,true);d.setUint32(42,offset,true);c.set(nb,46);
+ chunks.push(h,data);central.push(c);offset+=h.length+data.length;centralSize+=c.length;}
+ const footer=new Uint8Array(22),view=new DataView(footer.buffer);view.setUint32(0,0x06054b50,true);view.setUint16(8,entries.length,true);view.setUint16(10,entries.length,true);view.setUint32(12,centralSize,true);view.setUint32(16,offset,true);
+ return new Blob([...chunks,...central,footer],{type:"application/zip"});}
+$("export").onclick=()=>{save();if(!files.length){error("Aucune image chargée.");return;}
+ const entries=files.map(f=>{const n=stem(f.name);return ["labels/"+n+".txt",!changed.has(n)&&originals.has(n)?originals.get(n):serialize(annotations.get(n)||[])];});
+ const u=URL.createObjectURL(makeZip(entries)),a=document.createElement("a");a.href=u;a.download="labels_corriges.zip";document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);setStatus("ZIP généré : "+entries.length+" fichiers TXT. Vérifie le téléchargement dans Safari.");};
+$("demo").onclick=async()=>{if(files.length && !confirm("Remplacer la session en cours ? Exporte tes corrections avant."))return;
+ const svg='<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="#b9b8a7"/><path d="M75 95 C235 5 140 320 365 250 S560 90 700 350" fill="none" stroke="#626655" stroke-width="15" stroke-linecap="round"/><text x="30" y="470" fill="#474c45" font-size="24">Image fictive de démonstration</text></svg>';
+ const blob=new Blob([svg],{type:"image/svg+xml"});files=[new File([blob],"demo.svg",{type:"image/svg+xml"})];annotations=new Map([["demo",[{k:0,x:.08,y:.08,w:.40,h:.55}]]]);originals=new Map();changed=new Set();index=0;zoom=1;await load();
+};
+window.addEventListener("beforeunload",e=>{if(changed.size){e.preventDefault();e.returnValue="";}});
+window.addEventListener("error",e=>error("Erreur de l'application : "+e.message));
+draw();
+</script></body></html>
